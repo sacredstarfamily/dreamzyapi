@@ -22,8 +22,10 @@ def handle_error(status_code):
 
 @token_auth.verify_token
 def verify(token):
+    if not token:
+        return None
     user = db.session.execute(db.select(User).where(User.token==token)).scalar_one_or_none()
-    if user is not None and user.token_expiration > datetime.now(timezone.utc):
+    if user is not None and user.token_expiration and user.token_expiration > datetime.now(timezone.utc):
         return user
     return None
 
