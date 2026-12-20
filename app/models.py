@@ -39,7 +39,7 @@ class User(db.Model):
         self.save()
         
     def check_password(self, plaintext_password):
-        return check_password_hash(self.password, plaintext_password)
+        return bool(self.password) and check_password_hash(self.password, plaintext_password)
     
     def save(self):
         db.session.add(self)
@@ -48,7 +48,9 @@ class User(db.Model):
     def update(self, **kwargs):
         allowed_fields = {'username', 'first_name', 'last_name', 'email', 'password', 'location'}
         for attr, value in kwargs.items():
-            if attr in allowed_fields:
+            if attr == 'password':
+                self.password = generate_password_hash(value)
+            elif attr in allowed_fields:
                 setattr(self, attr, value)
         self.save()
         
@@ -58,7 +60,7 @@ class User(db.Model):
 
     def get_token(self):
         now = datetime.now(timezone.utc)
-        if self.token and self.token_expiration > now + timedelta(minutes=1):
+        if self.token and self.token_expiration and self.token_expiration > now + timedelta(minutes=1):
             return {"token": self.token, "tokenExpiration": self.token_expiration}
         self.token = secrets.token_hex(16)
         self.token_expiration = now + timedelta(hours=1)
@@ -71,7 +73,7 @@ class User(db.Model):
     @staticmethod
     def check_token(token):
         user = User.query.filter_by(token=token).first()
-        if user is None or user.token_expiration < datetime.now(timezone.utc):
+        if user is None or not user.token_expiration or user.token_expiration <= datetime.now(timezone.utc):
             return None
         return user
     
@@ -130,8 +132,8 @@ class Dream(db.Model):
             'sleepStart': self.sleep_start,
             'sleepEnd': self.sleep_end,
             'user_id': self.user_id,
-            'keywords': list(self.keywords),
-            'author': self.author.to_dict(),
+            'keywords': list(self.keywords or []),
+            'author': {'id': self.author.id, 'username': self.author.username},
             'likes': self.likes,
             'who_liked': self.who_liked,
             'interpretations': [
@@ -205,7 +207,7 @@ class Message(db.Model):
             'message': self.message,
             'log_date': self.log_date,
             'sender_id': self.sender_id,
-            'sender': sender.to_dict(),
+            'sender': {key: val for key, val in sender.to_dict().items() if key != 'email'},
             'receiver_id': self.receiver_id,
         }
         
@@ -275,4 +277,5 @@ class Review(db.Model):
             'user_id': self.user_id,
             'dream_id': self.dream_id
         }
+
 

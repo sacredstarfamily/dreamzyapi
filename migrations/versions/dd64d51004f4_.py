@@ -22,6 +22,7 @@ def upgrade():
         batch_op.alter_column('who_liked',
                existing_type=postgresql.ARRAY(sa.INTEGER()),
                type_=sa.ARRAY(sa.String()),
+               postgresql_using='who_liked::varchar[]',
                existing_nullable=True)
 
     # ### end Alembic commands ###
@@ -33,6 +34,8 @@ def downgrade():
         batch_op.alter_column('who_liked',
                existing_type=sa.ARRAY(sa.String()),
                type_=postgresql.ARRAY(sa.INTEGER()),
+               postgresql_using='who_liked::integer[]',
                existing_nullable=True)
 
     # ### end Alembic commands ###
+
