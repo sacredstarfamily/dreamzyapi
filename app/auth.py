@@ -12,7 +12,7 @@ token_auth = HTTPTokenAuth()
 def verify(username, password):
     if not username or not password or '\\x00' in username or '\\x00' in password or len(username) > 254 or len(password) > 1024:
         return None
-    user = db.session.execute(db.select(User).where(User.username==username)).scalar_one_or_none()
+    user = db.session.execute(db.select(User).where(User.username==username).with_for_update()).scalar_one_or_none()
     if user is not None and user.check_password(password):
         return user
     return None
