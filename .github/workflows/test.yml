@@ -1,0 +1,32 @@
+name: API tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: dreamzy
+          POSTGRES_PASSWORD: local-test-database
+          POSTGRES_DB: dreamzy
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://dreamzy:local-test-database@127.0.0.1:5432/dreamzy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: flask --app app db upgrade
+      - run: python -m unittest discover -s tests -v
