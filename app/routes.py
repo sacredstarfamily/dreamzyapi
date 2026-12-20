@@ -6,7 +6,15 @@ from .models import User, Dream, Interpretation, Exclusivity, Message, Review
 from .auth import basic_auth, token_auth
 from sqlalchemy import and_
 from sqlalchemy import func, or_, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
+@app.errorhandler(OperationalError)
+def database_unavailable(error):
+    db.session.rollback()
+    # Do not log connection strings or query parameters.
+    app.logger.warning('Database operation unavailable')
+    return {'error': 'Dreamzy database is temporarily unavailable. Please try again later.'}, 503
+
+
 @app.route('/')
 def index():
     return render_template('index.html')
