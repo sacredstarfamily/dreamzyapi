@@ -28,6 +28,12 @@ class DreamzyRouteTests(unittest.TestCase):
             response = self.client.get('/health')
         self.assertEqual(response.status_code, 503)
 
+    def test_missing_login_credentials_do_not_query_database(self):
+        with patch.object(db.session, 'execute') as execute:
+            response = self.client.get('/token')
+        self.assertEqual(response.status_code, 401)
+        execute.assert_not_called()
+
     def test_get_owned_dream_route_registered(self):
         rules = list(app.url_map.iter_rules())
         self.assertTrue(any(r.rule == '/mydreamz/<int:dream_id>' and 'GET' in r.methods for r in rules))
