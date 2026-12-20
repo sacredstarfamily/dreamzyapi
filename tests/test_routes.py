@@ -34,6 +34,18 @@ class DreamzyRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         execute.assert_not_called()
 
+    def test_malformed_token_rejected_without_db_query(self):
+        with patch.object(db.session, 'execute') as execute:
+            response = self.client.get('/users/me', headers={'Authorization': 'Bearer not-a-valid-token'})
+        self.assertEqual(response.status_code, 401)
+        execute.assert_not_called()
+
+    def test_invalid_dream_fields_rejected(self):
+        self.assertFalse(routes.valid_dream_fields({'exclusivity': 'EVERYONE'}))
+        self.assertFalse(routes.valid_dream_fields({'keywords': 'not-a-list'}))
+        self.assertFalse(routes.valid_dream_fields({'dream': 'x' * 6001}))
+        self.assertTrue(routes.valid_dream_fields({'dream': 'A dream', 'exclusivity': 'PRIVATE', 'keywords': []}))
+
     def test_get_owned_dream_route_registered(self):
         rules = list(app.url_map.iter_rules())
         self.assertTrue(any(r.rule == '/mydreamz/<int:dream_id>' and 'GET' in r.methods for r in rules))

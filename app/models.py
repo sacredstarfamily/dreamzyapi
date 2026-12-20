@@ -133,7 +133,7 @@ class Dream(db.Model):
             'sleepEnd': self.sleep_end,
             'user_id': self.user_id,
             'keywords': list(self.keywords or []),
-            'author': self.author.to_dict(),
+            'author': {'id': self.author.id, 'username': self.author.username},
             'likes': self.likes,
             'who_liked': self.who_liked,
             'interpretations': [
@@ -207,7 +207,7 @@ class Message(db.Model):
             'message': self.message,
             'log_date': self.log_date,
             'sender_id': self.sender_id,
-            'sender': sender.to_dict(),
+            'sender': {key: val for key, val in sender.to_dict().items() if key != 'email'},
             'receiver_id': self.receiver_id,
         }
         

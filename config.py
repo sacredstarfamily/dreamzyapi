@@ -18,3 +18,10 @@ def database_uri():
 class Config:
     SQLALCHEMY_DATABASE_URI = database_uri()
     SQLALCHEMY_ENGINE_OPTIONS = {'pool_pre_ping': True}
+    if SQLALCHEMY_DATABASE_URI.startswith('postgresql'):
+        SQLALCHEMY_ENGINE_OPTIONS.update(
+            connect_args={'connect_timeout': 5},
+            pool_size=3,
+            max_overflow=2,
+            pool_timeout=5,
+        )

@@ -6,13 +6,41 @@ from .models import User, Dream, Interpretation, Exclusivity, Message, Review
 from .auth import basic_auth, token_auth
 from sqlalchemy import and_
 from sqlalchemy import func, or_, text
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 @app.errorhandler(OperationalError)
 def database_unavailable(error):
     db.session.rollback()
     # Do not log connection strings or query parameters.
     app.logger.warning('Database operation unavailable')
     return {'error': 'Dreamzy database is temporarily unavailable. Please try again later.'}, 503
+
+
+@app.errorhandler(IntegrityError)
+def invalid_database_write(error):
+    db.session.rollback()
+    return {'error': 'The request conflicts with an existing record or references a missing record.'}, 409
+
+
+def valid_text(value, limit, allow_empty=False):
+    return (isinstance(value, str) and '\\x00' not in value
+            and len(value) <= limit and (allow_empty or bool(value.strip())))
+
+
+def valid_dream_fields(data):
+    if 'dream' in data and not valid_text(data['dream'], 6000):
+        return False
+    if 'exclusivity' in data and data['exclusivity'] not in ('PUBLIC', 'EXCLUSIVE', 'PRIVATE'):
+        return False
+    for field in ('sleepStart', 'sleepEnd', 'sleep_start', 'sleep_end'):
+        if field in data and not valid_text(data[field], 128, allow_empty=True):
+            return False
+    if 'keywords' in data:
+        keywords = data['keywords']
+        if not isinstance(keywords, list) or len(keywords) > 100:
+            return False
+        if any(not valid_text(word, 128, allow_empty=True) for word in keywords):
+            return False
+    return True
 
 
 @app.route('/')
@@ -44,7 +72,7 @@ def create_user():
             missing_fields.append(field)
     if missing_fields:
         return {'error': f"{', '.join(missing_fields)} must be in the request body"}, 400
-    if any(not isinstance(data[field], str) or not data[field].strip() for field in required_fields):
+    if any(not valid_text(data[field], 1024 if field == 'password' else 254) for field in required_fields):
         return {'error': 'All registration fields must be nonempty strings'}, 400
     first_name = data.get('firstName')
     last_name = data.get('lastName')
@@ -78,8 +106,10 @@ def update_user():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return {'error': 'Expected a JSON object'}, 400
-    if 'password' in data and (not isinstance(data['password'], str) or not data['password']):
-        return {'error': 'Password must be a nonempty string'}, 400
+    allowed = {'first_name': 254, 'last_name': 254, 'username': 254, 'email': 254, 'password': 1024, 'location': 64}
+    if any(field in data and not valid_text(data[field], limit, allow_empty=field == 'location')
+           for field, limit in allowed.items()):
+        return {'error': 'Invalid profile field'}, 400
     current_user = token_auth.current_user()
     current_user.update(**data)
     return current_user.to_dict()
@@ -113,6 +143,8 @@ def create_dream():
             missing_fields.append(field)
     if missing_fields:
         return {'error': f"{', '.join(missing_fields)} must be in the request body"}, 400
+    if not valid_dream_fields(data):
+        return {'error': 'Invalid dream fields'}, 400
     current_user = token_auth.current_user()
     new_dream = Dream(user_id=current_user.id, dream=data.get('dream'), sleep_start=data.get('sleepStart'), sleep_end=data.get('sleepEnd'), exclusivity=data.get('exclusivity'), keywords=data.get('keywords'))
     return new_dream.to_dict(), 201
@@ -151,6 +183,8 @@ def update_dream(dream_id):
         aliases.get(key, key): value for key, value in data.items()
         if aliases.get(key, key) in allowed
     }
+    if not valid_dream_fields(updates):
+        return {'error': 'Invalid dream fields'}, 400
     dream.update(**updates)
     return dream.to_dict()
 
@@ -188,9 +222,11 @@ def get_dream(dream_id):
 @token_auth.login_required
 def send_like(dream_id):
     current_user = token_auth.current_user()
-    dream = db.session.execute(db.select(Dream).where(Dream.id == dream_id)).scalar_one_or_none()
+    dream = db.session.execute(db.select(Dream).where(Dream.id == dream_id).with_for_update()).scalar_one_or_none()
     if dream is None or dream.exclusivity != Exclusivity.PUBLIC:
         return {'error': 'Dream not found'}, 404
+    # Refresh while locking both rows; concurrent requests cannot overwrite likes.
+    db.session.refresh(current_user, with_for_update=True)
     if dream.id in (current_user.liked_dreams or []):
         return dream.to_dict()
     dream.likes = (dream.likes or 0) + 1
@@ -214,6 +250,8 @@ def create_interpretation():
             missing_fields.append(field)
     if missing_fields:
         return {'error': f"{', '.join(missing_fields)} must be in the request body"}, 400
+    if not valid_text(data['interpretation'], 6000) or type(data['dreamId']) is not int or not 0 < data['dreamId'] < 2**31:
+        return {'error': 'Invalid interpretation fields'}, 400
     current_user = token_auth.current_user()
     dream = db.session.execute(db.select(Dream).where(Dream.id == data.get('dreamId'))).scalar_one_or_none()
     if dream is None or (
@@ -237,10 +275,8 @@ def update_interpretation(interpretation_id):
         return {'error': 'Interpretation not found'}, 404
     if interpretation.interpreter_id != current_user.id:
         return {'error': 'You are not authorized to update this interpretation'}, 403
-    if not isinstance(data.get('interpretation'), str) or not data['interpretation'].strip():
-        return {'error': 'Interpretation is required'}, 400
-    if len(data['interpretation']) > 6000:
-        return {'error': 'Interpretation is too long'}, 400
+    if not valid_text(data.get('interpretation'), 6000):
+        return {'error': 'Interpretation is required and must be at most 6000 characters'}, 400
     interpretation.interpretation = data['interpretation']
     interpretation.save()
     return interpretation.to_dict()
@@ -259,7 +295,12 @@ def sendMessage(user_id):
         return {'error': 'User not found'}, 404
     if current_user.id != user.id:
         return {'error': 'cannot send messages'}, 403
-    new_message = Message(sender_id=current_user.id, receiver_id=data.get('messageTo'), message=data.get('message'))
+    recipient_id = data.get('messageTo')
+    if type(recipient_id) is not int or not 0 < recipient_id < 2**31 or not valid_text(data.get('message'), 6000):
+        return {'error': 'Invalid message fields'}, 400
+    if db.session.get(User, recipient_id) is None:
+        return {'error': 'Recipient not found'}, 404
+    new_message = Message(sender_id=current_user.id, receiver_id=recipient_id, message=data['message'])
     return new_message.to_dict(), 201
 
 @app.route('/users/messages/<int:user_id>')
@@ -287,8 +328,8 @@ def add_review(dream_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return {'error': 'Your content-type must be application/json'}, 400
-    if 'content' not in data or 'rating' not in data:
-        return {'error': 'Missing content or rating'}, 400
+    if not valid_text(data.get('content'), 1000) or type(data.get('rating')) is not int or not 1 <= data['rating'] <= 5:
+        return {'error': 'Review content and a rating from 1 to 5 are required'}, 400
     
     review = Review(
         content=data['content'],

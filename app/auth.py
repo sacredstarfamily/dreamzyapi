@@ -10,7 +10,7 @@ token_auth = HTTPTokenAuth()
 
 @basic_auth.verify_password
 def verify(username, password):
-    if not username or not password:
+    if not username or not password or '\\x00' in username or '\\x00' in password or len(username) > 254 or len(password) > 1024:
         return None
     user = db.session.execute(db.select(User).where(User.username==username)).scalar_one_or_none()
     if user is not None and user.check_password(password):
@@ -24,7 +24,7 @@ def handle_error(status_code):
 
 @token_auth.verify_token
 def verify(token):
-    if not token:
+    if not token or len(token) != 32 or any(c not in '0123456789abcdef' for c in token):
         return None
     user = db.session.execute(db.select(User).where(User.token==token)).scalar_one_or_none()
     if user is not None and user.token_expiration and user.token_expiration > datetime.now(timezone.utc):
