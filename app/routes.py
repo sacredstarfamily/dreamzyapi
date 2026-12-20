@@ -5,16 +5,30 @@ from . import app, db
 from .models import User, Dream, Interpretation, Exclusivity, Message, Review
 from .auth import basic_auth, token_auth
 from sqlalchemy import and_
-from sqlalchemy import or_
+from sqlalchemy import func, or_, text
+from sqlalchemy.exc import SQLAlchemyError
 @app.route('/')
 def index():
     return render_template('index.html')
+
+@app.route('/health')
+def health():
+    try:
+        db.session.execute(text('SELECT 1'))
+    except SQLAlchemyError:
+        db.session.rollback()
+        app.logger.warning('Database readiness check failed')
+        return {'status': 'unavailable'}, 503
+    return {'status': 'ok'}, 200
+
 
 @app.route('/users', methods=['POST'])
 def create_user():
     if not request.is_json:
         return {'error': 'Your content-type must be application/json'}, 400
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Expected a JSON object'}, 400
     required_fields = ['firstName', 'lastName', 'username', 'email', 'password']
     missing_fields = []
     for field in required_fields:
@@ -22,6 +36,8 @@ def create_user():
             missing_fields.append(field)
     if missing_fields:
         return {'error': f"{', '.join(missing_fields)} must be in the request body"}, 400
+    if any(not isinstance(data[field], str) or not data[field].strip() for field in required_fields):
+        return {'error': 'All registration fields must be nonempty strings'}, 400
     first_name = data.get('firstName')
     last_name = data.get('lastName')
     username = data.get('username')
@@ -51,7 +67,11 @@ def get_me():
 def update_user():
     if not request.is_json:
         return {'error': 'Your content-type must be application/json'}, 400
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Expected a JSON object'}, 400
+    if 'password' in data and (not isinstance(data['password'], str) or not data['password']):
+        return {'error': 'Password must be a nonempty string'}, 400
     current_user = token_auth.current_user()
     current_user.update(**data)
     return current_user.to_dict()
@@ -75,7 +95,9 @@ def get_user_dreams():
 def create_dream():
     if not request.is_json:
         return {'error': 'Your content-type must be application/json'}, 400
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Expected a JSON object'}, 400
     required_fields = ['dream', 'sleepStart', 'sleepEnd', 'exclusivity', 'keywords']
     missing_fields = []
     for field in required_fields:
@@ -87,19 +109,41 @@ def create_dream():
     new_dream = Dream(user_id=current_user.id, dream=data.get('dream'), sleep_start=data.get('sleepStart'), sleep_end=data.get('sleepEnd'), exclusivity=data.get('exclusivity'), keywords=data.get('keywords'))
     return new_dream.to_dict(), 201
 
+@app.route('/mydreamz/<int:dream_id>')
+@token_auth.login_required
+def get_user_dream(dream_id):
+    current_user = token_auth.current_user()
+    dream = db.session.execute(db.select(Dream).where(
+        and_(Dream.id == dream_id, Dream.user_id == current_user.id)
+    )).scalar_one_or_none()
+    if dream is None:
+        return {'error': 'Dream not found'}, 404
+    return dream.to_dict()
+
+
 @app.route('/mydreamz/<int:dream_id>', methods=['PUT'])
 @token_auth.login_required
 def update_dream(dream_id):
     if not request.is_json:
         return {'error': 'Your content-type must be application/json'}, 400
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Expected a JSON object'}, 400
     current_user = token_auth.current_user()
     dream = db.session.execute(db.select(Dream).where(Dream.id == dream_id)).scalar_one_or_none()
     if dream is None:
         return {'error': 'Dream not found'}, 404
     if dream.user_id != current_user.id:
         return {'error': 'You are not authorized to update this dream'}, 403
-    dream.update(**data)
+    # The React client submits camelCase sleep fields. Only permit editable
+    # content, not ownership, likes, or other server-managed fields.
+    aliases = {'sleepStart': 'sleep_start', 'sleepEnd': 'sleep_end'}
+    allowed = {'dream', 'sleep_start', 'sleep_end', 'exclusivity', 'keywords'}
+    updates = {
+        aliases.get(key, key): value for key, value in data.items()
+        if aliases.get(key, key) in allowed
+    }
+    dream.update(**updates)
     return dream.to_dict()
 
 @app.route('/mydreamz/<int:dream_id>', methods=['DELETE'])
@@ -120,7 +164,7 @@ def get_dreams():
     select_stmt = db.select(Dream).where(Dream.exclusivity == Exclusivity.PUBLIC)
     search = request.args.get('search')
     if search:
-        select_stmt = select_stmt.where(and_(Dream.keywords.ANY(f'%{search}%'), Dream.exclusivity == Exclusivity.PUBLIC))
+        select_stmt = select_stmt.where(func.array_to_string(Dream.keywords, ' ').ilike(f'%{search}%'))
     dreams = db.session.execute(select_stmt).scalars().all()
     return [dream.to_dict() for dream in dreams]
 
@@ -137,13 +181,14 @@ def get_dream(dream_id):
 def send_like(dream_id):
     current_user = token_auth.current_user()
     dream = db.session.execute(db.select(Dream).where(Dream.id == dream_id)).scalar_one_or_none()
-    if dream is None:
+    if dream is None or dream.exclusivity != Exclusivity.PUBLIC:
         return {'error': 'Dream not found'}, 404
-    dream.likes += 1
-    dream.who_liked = dream.who_liked + [current_user.username]
-    current_user.liked_dreams = current_user.liked_dreams + [dream.id]
-    current_user.save()
-    dream.save()
+    if dream.id in (current_user.liked_dreams or []):
+        return dream.to_dict()
+    dream.likes = (dream.likes or 0) + 1
+    dream.who_liked = (dream.who_liked or []) + [current_user.username]
+    current_user.liked_dreams = (current_user.liked_dreams or []) + [dream.id]
+    db.session.commit()
     return dream.to_dict()
 
 @app.route('/interpretations', methods=['POST'])
@@ -151,7 +196,9 @@ def send_like(dream_id):
 def create_interpretation():
     if not request.is_json:
         return {'error': 'Your content-type must be application/json'}, 400
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Expected a JSON object'}, 400
     required_fields = ['interpretation', 'dreamId']
     missing_fields = []
     for field in required_fields:
@@ -161,7 +208,9 @@ def create_interpretation():
         return {'error': f"{', '.join(missing_fields)} must be in the request body"}, 400
     current_user = token_auth.current_user()
     dream = db.session.execute(db.select(Dream).where(Dream.id == data.get('dreamId'))).scalar_one_or_none()
-    if dream is None:
+    if dream is None or (
+        dream.exclusivity != Exclusivity.PUBLIC and dream.user_id != current_user.id
+    ):
         return {'error': 'Dream not found'}, 404
     new_interpretation = Interpretation(interpretation=data.get('interpretation'), dream_id=dream.id, interpreter_id=current_user.id)
     return new_interpretation.to_dict(), 201
@@ -171,14 +220,21 @@ def create_interpretation():
 def update_interpretation(interpretation_id):
     if not request.is_json:
         return {'error': 'Your content-type must be application/json'}, 400
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Expected a JSON object'}, 400
     current_user = token_auth.current_user()
     interpretation = db.session.execute(db.select(Interpretation).where(Interpretation.id == interpretation_id)).scalar_one_or_none()
     if interpretation is None:
         return {'error': 'Interpretation not found'}, 404
     if interpretation.interpreter_id != current_user.id:
         return {'error': 'You are not authorized to update this interpretation'}, 403
-    interpretation.update(**data)
+    if not isinstance(data.get('interpretation'), str) or not data['interpretation'].strip():
+        return {'error': 'Interpretation is required'}, 400
+    if len(data['interpretation']) > 6000:
+        return {'error': 'Interpretation is too long'}, 400
+    interpretation.interpretation = data['interpretation']
+    interpretation.save()
     return interpretation.to_dict()
 
 @app.route('/users/messages/<int:user_id>', methods=['POST'])
@@ -186,7 +242,9 @@ def update_interpretation(interpretation_id):
 def sendMessage(user_id):
     if not request.is_json:
         return {'error': 'Your content-type must be application/json'}, 400
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Expected a JSON object'}, 400
     current_user = token_auth.current_user()
     user = db.session.execute(db.select(User).where(User.id == user_id)).scalar_one_or_none()
     if user is None:
@@ -213,10 +271,14 @@ def getMessages(user_id):
 def add_review(dream_id):
     current_user = token_auth.current_user()
     dream = db.session.execute(db.select(Dream).where(Dream.id == dream_id)).scalar_one_or_none()
-    if dream is None:
+    if dream is None or (
+        dream.exclusivity != Exclusivity.PUBLIC and dream.user_id != current_user.id
+    ):
         return {'error': 'Dream not found'}, 404
-    
-    data = request.get_json()
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {'error': 'Your content-type must be application/json'}, 400
     if 'content' not in data or 'rating' not in data:
         return {'error': 'Missing content or rating'}, 400
     
@@ -226,8 +288,8 @@ def add_review(dream_id):
         user_id=current_user.id,
         dream_id=dream_id
     )
-    review.save()
     return review.to_dict(), 201
+
 
 
 
