@@ -10,6 +10,8 @@ token_auth = HTTPTokenAuth()
 
 @basic_auth.verify_password
 def verify(username, password):
+    if not username or not password:
+        return None
     user = db.session.execute(db.select(User).where(User.username==username)).scalar_one_or_none()
     if user is not None and user.check_password(password):
         return user
